@@ -73,7 +73,7 @@ If you lose a device, revoke the token on GitHub and create a new one. **Disconn
 
 1. Bump `CACHE` in `app/sw.js`, for example from `liftlog-v1` to `liftlog-v2`. Without the bump, installed copies keep serving the old files.
 2. Add any new file under `app/` to the `SHELL` list in the same file.
-3. Commit, push `main`, then run `tools/deploy.sh`. It publishes `app/` to the `gh-pages` branch, which GitHub Pages serves.
+3. Push to `main`. `.github/workflows/pages.yml` deploys `app/` to GitHub Pages.
 
 ## Code layout
 
