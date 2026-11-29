@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Liftlog unit tests</title>
+  <link rel="icon" href="data:,">
+  <style>
+    body { font: 13px/1.5 ui-monospace, Menlo, monospace; margin: 16px; background: #fff; color: #111; }
+    .ok { color: #15803d; } .fail { color: #b91c1c; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>Liftlog unit tests</h1>
+  <p id="summary">Running…</p>
+  <div id="out"></div>
+  <script type="module">
+    const out = document.getElementById('out');
+    const results = [];
+    let tests = [];
+    try {
+      ({ tests } = await import('./engine.test.js'));
+    } catch (e) {
+      results.push({ name: 'load engine.test.js', ok: false, error: String(e?.stack ?? e) });
+    }
+    for (const t of tests) {
+      try {
+        await t.fn();
+        results.push({ name: t.name, ok: true });
+      } catch (e) {
+        results.push({ name: t.name, ok: false, error: String(e?.stack ?? e) });
+      }
+    }
+    for (const r of results) {
+      const line = document.createElement('div');
+      line.className = r.ok ? 'ok' : 'fail';
+      line.textContent = `${r.ok ? 'ok  ' : 'FAIL'} ${r.name}${r.ok ? '' : `\n     ${r.error}`}`;
+      out.append(line);
+    }
+    const failed = results.filter((r) => !r.ok).length;
+    document.getElementById('summary').textContent = `${results.length - failed} passed, ${failed} failed`;
+    window.__results = { done: true, passed: results.length - failed, failed, results };
+  </script>
+</body>
+</html>
