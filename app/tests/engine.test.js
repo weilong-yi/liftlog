@@ -1,7 +1,9 @@
 import {
   e1rm, insights, isE1rmPr, prs, suggestNext, trend, weeklyRate, weeklySets,
 } from '../js/engine.js';
-import { activeSession, emptyDb, EPOCH, live } from '../js/model.js';
+import { exportDb, hevyToDb, parseCsv, parseDb } from '../js/io.js';
+import { activeSession, DataError, emptyDb, EPOCH, live } from '../js/model.js';
+import { SEED } from '../js/seed.js';
 import { reduce } from '../js/store.js';
 import { merge, sync, SyncError } from '../js/sync.js';
 
@@ -636,4 +638,132 @@ test('sync: files over 1 MB are read through the blob API', async () => {
   const d = device(withRecords());
   await sync({ fetch: gh.fetch, ...d, config });
   assert.deepEqual(d.box.db.weighIns, { '2026-11-01': wi(80, at(1)) });
+});
+
+// ---------------------------------------------------------------- io
+
+test('parseCsv: quoted commas, escaped quotes, newlines in quotes, CRLF, BOM, empty fields', () => {
+  const text = '﻿a,"b,c","say ""hi"""\r\n1,,"line\nbreak"\n"",x,\r\n';
+  assert.deepEqual(parseCsv(text), [['a', 'b,c', 'say "hi"'], ['1', '', 'line\nbreak'], ['', 'x', '']]);
+  assert.deepEqual(parseCsv('a,b'), [['a', 'b']], 'no trailing newline');
+});
+
+const fixture = async (name) => (await fetch(`./fixtures/${name}`)).text();
+const local = (y, mo, d, h, mi) => new Date(y, mo - 1, d, h, mi).toISOString();
+const findSession = (db, title, startedAt) => Object.values(db.sessions).find((s) => s.title === title && s.startedAt === startedAt);
+
+test('hevyToDb: maps sessions, set types, rpe to rir, notes, and creates unknown exercises', async () => {
+  const base = emptyDb(SEED);
+  const out = hevyToDb(await fixture('hevy_sample.csv'), base);
+  assert.equal(out.sessions, 7);
+  assert.equal(out.sets, 53, 'the duration-only Plank row is skipped');
+  assert.equal(out.newExercises, 1);
+
+  const push = findSession(out.db, 'Push, Heavy', local(2026, 11, 25, 18, 2));
+  assert.ok(push, 'start_time read as local time');
+  assert.equal(push.endedAt, local(2026, 11, 25, 19, 0));
+  assert.equal(push.entries[0].exerciseId, 'bench-press-barbell');
+  assert.deepEqual(push.entries[0].sets, [
+    { kind: 'warmup', kg: 40, reps: 10, rir: null, done: true },
+    { kind: 'working', kg: 80, reps: 8, rir: 2, done: true },
+    { kind: 'working', kg: 80, reps: 8, rir: 2, done: true },
+    { kind: 'working', kg: 80, reps: 8, rir: 2, done: true },
+  ]);
+  const first = findSession(out.db, 'Push, Heavy', local(2026, 11, 7, 18, 2));
+  assert.equal(first.entries[2].sets[2].kind, 'drop', 'dropset');
+  assert.close(first.entries[0].sets[2].rir, 1.5, 'rpe 8.5');
+  const pull = findSession(out.db, 'Pull', local(2026, 11, 10, 18, 15));
+  assert.deepEqual(pull.entries[2].sets[2], { kind: 'failure', kg: 14, reps: 9, rir: 0, done: true });
+  const pullUps = findSession(out.db, 'Pull', local(2026, 11, 21, 10, 30)).entries[1];
+  assert.equal(pullUps.exerciseId, 'pull-up');
+  assert.equal(pullUps.sets[0].kg, 0, 'empty weight is bodyweight');
+
+  const zercher = out.db.exercises['hevy-zercher-squat'];
+  assert.ok(zercher, 'unknown exercise created');
+  assert.equal(zercher.name, 'Zercher Squat');
+  assert.equal(zercher.equipment, 'other');
+  assert.deepEqual([zercher.primary, zercher.secondary], [[], []]);
+  const legs = findSession(out.db, 'Legs', local(2026, 11, 13, 17, 40));
+  assert.equal(legs.entries.find((e) => e.exerciseId === zercher.id).note, 'Felt awkward, "new" lift\nkeep elbows in');
+  assert.ok(!Object.values(out.db.exercises).some((e) => e.name === 'Plank'));
+});
+
+test('hevyToDb: weight_lbs is converted to kg', async () => {
+  const out = hevyToDb(await fixture('hevy_sample_lbs.csv'), emptyDb(SEED));
+  const upper = findSession(out.db, 'Upper', local(2026, 11, 3, 7, 15));
+  assert.close(upper.entries[0].sets[1].kg, 135 * 0.45359237);
+  assert.equal(upper.entries[1].sets[0].kg, 0);
+  assert.close(upper.entries[1].sets[1].kg, 25 * 0.45359237);
+  const lower = findSession(out.db, 'Lower', local(2026, 11, 5, 7, 10));
+  assert.equal(lower.entries[0].exerciseId, 'deadlift-barbell');
+  assert.close(lower.entries[0].sets[0].rir, 2.5);
+});
+
+test('hevyToDb: matches names and aliases case-insensitively', () => {
+  const csv = [
+    'title,start_time,end_time,exercise_title,set_index,set_type,weight_kg,reps,rpe',
+    'A,"1 Nov 2026, 10:00","1 Nov 2026, 11:00",bench press (BARBELL),0,normal,60,8,',
+    'A,"1 Nov 2026, 10:00","1 Nov 2026, 11:00",ohp,0,normal,40,8,',
+  ].join('\n');
+  const s = Object.values(hevyToDb(csv, emptyDb(SEED)).db.sessions)[0];
+  assert.deepEqual(s.entries.map((e) => e.exerciseId), ['bench-press-barbell', 'overhead-press-barbell']);
+});
+
+test('hevyToDb: importing the same file again does not duplicate or revive sessions', async () => {
+  const text = await fixture('hevy_sample.csv');
+  const once = reduce(emptyDb(SEED), { type: 'importData', now: at(40), db: hevyToDb(text, emptyDb(SEED)).db });
+  assert.equal(live(once.sessions).length, 7);
+  const twice = reduce(once, { type: 'importData', now: at(41), db: hevyToDb(text, once).db });
+  assert.deepEqual(twice, once);
+  const id = Object.keys(once.sessions)[0];
+  const deleted = reduce(once, { type: 'deleteSession', now: at(42), sessionId: id });
+  const again = reduce(deleted, { type: 'importData', now: at(43), db: hevyToDb(text, deleted).db });
+  assert.equal(again.sessions[id].deleted, true, 'a deleted import stays deleted');
+});
+
+test('hevyToDb: rejects files that are not Hevy exports', () => {
+  assert.throws(() => hevyToDb('name,weight\nx,1', emptyDb(SEED)), DataError);
+  const badTime = 'title,start_time,exercise_title,set_type,weight_kg,reps\nA,yesterday-ish,Squat,normal,60,5';
+  assert.throws(() => hevyToDb(badTime, emptyDb(SEED)), DataError);
+});
+
+test('JSON backup: export then parse round-trips the Db', () => {
+  const db = run(emptyDb(SEED),
+    { type: 'startSession', now: at(0), id: 's1', title: 'Push' },
+    { type: 'addEntry', now: at(0, 1), sessionId: 's1', exerciseId: 'bench-press-barbell', sets: [W(60, 10, 2)] },
+    { type: 'finishSession', now: at(0, 40), sessionId: 's1' },
+    { type: 'logWeight', now: at(0), date: '2026-11-01', kg: 80.4 });
+  assert.deepEqual(parseDb(exportDb(db)), db);
+});
+
+test('JSON backup: bad input is rejected at the boundary with a DataError', () => {
+  const good = JSON.parse(exportDb(emptyDb(SEED)));
+  const bad = (mutate) => {
+    const copy = structuredClone(good);
+    mutate(copy);
+    return JSON.stringify(copy);
+  };
+  assert.throws(() => parseDb('{not json'), DataError, 'not JSON');
+  assert.throws(() => parseDb('[]'), DataError, 'not an object');
+  assert.throws(() => parseDb(bad((d) => { d.version = 2; })), DataError, 'version');
+  assert.throws(() => parseDb(bad((d) => { delete d.sessions; })), DataError, 'missing sessions');
+  assert.throws(() => parseDb(bad((d) => { d.weighIns['last week'] = { kg: 80, updatedAt: at(0), deleted: false }; })), DataError, 'date key');
+  assert.throws(() => parseDb(bad((d) => {
+    d.sessions.s1 = { ...session('s1', 0, [['x', [W(60, 5)]]]) };
+    d.sessions.s1.entries[0].sets[0].kg = 'heavy';
+  })), DataError, 'set weight');
+  assert.throws(() => parseDb(bad((d) => { d.exercises['bench-press-barbell'].progression = { kind: 'double', sets: 3 }; })), DataError, 'progression');
+  const e = assert.throws(() => parseDb(bad((d) => { d.settings.unit = 'stone'; })), DataError);
+  assert.ok(/settings\.unit/.test(e.message), 'message names the field');
+});
+
+test('JSON backup: importing goes through merge and keeps newer local data', () => {
+  const localDb = run(emptyDb(SEED),
+    { type: 'logWeight', now: at(5), date: '2026-11-01', kg: 79 });
+  const backup = run(emptyDb(SEED),
+    { type: 'logWeight', now: at(1), date: '2026-11-01', kg: 82 },
+    { type: 'logWeight', now: at(1), date: '2026-10-30', kg: 82.5 });
+  const after = reduce(localDb, { type: 'importData', now: at(6), db: parseDb(exportDb(backup)) });
+  assert.equal(after.weighIns['2026-11-01'].kg, 79, 'newer local value kept');
+  assert.equal(after.weighIns['2026-10-30'].kg, 82.5, 'missing record added');
 });
