@@ -3,3 +3,4 @@ __pycache__/
 tests/screenshots/
 .DS_Store
 BRIEF.md
+artifacts/
