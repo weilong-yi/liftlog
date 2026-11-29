@@ -139,5 +139,10 @@ export function parseDb(text) {
   }
   if (!isObject(value) || !('version' in value)) throw new DataError('Not a Liftlog backup: no version field');
   checkDb(value, 'backup');
+  for (const s of Object.values(value.sessions)) {
+    for (const [i, e] of s.entries.entries()) {
+      if (!Object.hasOwn(value.exercises, e.exerciseId)) fail(`backup.sessions.${s.id}.entries[${i}].exerciseId`, 'names an exercise that is not in the file');
+    }
+  }
   return value;
 }

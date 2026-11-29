@@ -753,6 +753,7 @@ test('JSON backup: bad input is rejected at the boundary with a DataError', () =
     d.sessions.s1.entries[0].sets[0].kg = 'heavy';
   })), DataError, 'set weight');
   assert.throws(() => parseDb(bad((d) => { d.exercises['bench-press-barbell'].progression = { kind: 'double', sets: 3 }; })), DataError, 'progression');
+  assert.throws(() => parseDb(bad((d) => { d.sessions.s1 = session('s1', 0, [['no-such-lift', [W(60, 5)]]]); })), DataError, 'unknown exercise');
   const e = assert.throws(() => parseDb(bad((d) => { d.settings.unit = 'stone'; })), DataError);
   assert.ok(/settings\.unit/.test(e.message), 'message names the field');
 });

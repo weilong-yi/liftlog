@@ -1,0 +1,14 @@
+{
+  "name": "Liftlog",
+  "short_name": "Liftlog",
+  "description": "Log strength workouts and body weight, with rule-based suggestions.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0e0e10",
+  "theme_color": "#2457d6",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

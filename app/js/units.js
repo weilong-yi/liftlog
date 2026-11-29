@@ -9,12 +9,15 @@ export const toUnit = (kg, unit) => (unit === 'lb' ? kg / KG_PER_LB : kg);
 /** @param {number} value @param {'kg'|'lb'} unit */
 export const fromUnit = (value, unit) => (unit === 'lb' ? value * KG_PER_LB : value);
 
-/** Display value, rounded to 0.25 kg or 0.5 lb. */
-export const displayWeight = (kg, unit) => Math.round(toUnit(kg, unit) / STEP[unit]) * STEP[unit];
+/** Scales read to 0.1, so body weight keeps that precision instead of the plate step. */
+export const BODY_STEP = 0.1;
+
+/** Display value, rounded to 0.25 kg or 0.5 lb unless another step is given. */
+export const displayWeight = (kg, unit, step = STEP[unit]) => Math.round(toUnit(kg, unit) / step) * step;
 
 export const formatNumber = (n, digits = 2) => String(Number(n.toFixed(digits)) || 0);
 
-export const formatWeight = (kg, unit) => `${formatNumber(displayWeight(kg, unit))} ${unit}`;
+export const formatWeight = (kg, unit, step = STEP[unit]) => `${formatNumber(displayWeight(kg, unit, step))} ${unit}`;
 
 export const formatVolume = (kg, unit) => `${Math.round(toUnit(kg, unit)).toLocaleString('en-US')} ${unit}`;
 
