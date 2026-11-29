@@ -3,6 +3,7 @@ import {
 } from '../js/engine.js';
 import { activeSession, emptyDb, EPOCH, live } from '../js/model.js';
 import { reduce } from '../js/store.js';
+import { merge, sync, SyncError } from '../js/sync.js';
 
 export const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
@@ -421,4 +422,218 @@ test('prs: best e1RM and heaviest counted set; isE1rmPr compares against that be
   assert.ok(!isE1rmPr(W(90, 10), 'bench', sessions), 'a tie is not a PR');
   assert.ok(!isE1rmPr(set('warmup', 200, 5), 'bench', sessions), 'warmups never PR');
   assert.ok(!isE1rmPr(W(50, 5), 'squat', sessions), 'no earlier best');
+});
+
+// ---------------------------------------------------------------- merge
+
+const wi = (kg, updatedAt, deleted = false) => ({ kg, updatedAt, deleted });
+const withRecords = ({ sessions = {}, weighIns = {}, exercises = {}, settings: s } = {}) => ({
+  ...emptyDb(exercises), sessions, weighIns, ...(s && { settings: s }),
+});
+
+test('merge: last writer wins per record, in either order', () => {
+  const a = withRecords({ weighIns: { '2026-11-01': wi(80, at(1)), '2026-11-02': wi(70, at(1)) }, settings: settings({ unit: 'lb', updatedAt: at(5) }) });
+  const b = withRecords({ weighIns: { '2026-11-01': wi(81, at(2)), '2026-11-03': wi(60, at(1)) }, settings: settings({ goal: 'cut', updatedAt: at(4) }) });
+  const expected = withRecords({ weighIns: { '2026-11-01': wi(81, at(2)), '2026-11-02': wi(70, at(1)), '2026-11-03': wi(60, at(1)) }, settings: settings({ unit: 'lb', updatedAt: at(5) }) });
+  assert.deepEqual(merge(a, b), expected);
+  assert.deepEqual(merge(b, a), expected);
+});
+
+test('merge: a tombstone beats an older edit, and a later edit revives the record', () => {
+  const edit = withRecords({ weighIns: { '2026-11-01': wi(80, at(1)) } });
+  const del = withRecords({ weighIns: { '2026-11-01': wi(80, at(2), true) } });
+  assert.equal(merge(edit, del).weighIns['2026-11-01'].deleted, true);
+  assert.equal(merge(del, edit).weighIns['2026-11-01'].deleted, true);
+  const revive = withRecords({ weighIns: { '2026-11-01': wi(79, at(3)) } });
+  assert.deepEqual(merge(del, revive).weighIns['2026-11-01'], wi(79, at(3)));
+  assert.deepEqual(merge(revive, del).weighIns['2026-11-01'], wi(79, at(3)));
+});
+
+test('merge: two open sessions keep the newest open and close the other at its updatedAt', () => {
+  const s1 = session('s1', 0, [], { endedAt: null, updatedAt: at(0, 30) });
+  const s2 = session('s2', 0, [], { startedAt: at(0, 5), endedAt: null, updatedAt: at(0, 20) });
+  for (const m of [merge(withRecords({ sessions: { s1 } }), withRecords({ sessions: { s2 } })), merge(withRecords({ sessions: { s2 } }), withRecords({ sessions: { s1 } }))]) {
+    assert.equal(m.sessions.s2.endedAt, null, 'newest stays open');
+    assert.equal(m.sessions.s1.endedAt, at(0, 30), 'older closes at its updatedAt');
+    assert.equal(activeSession(m).id, 's2');
+  }
+});
+
+test('merge: equal updatedAt with different content breaks the tie the same way in both orders', () => {
+  const a = withRecords({ weighIns: { '2026-11-01': wi(80, at(1)) } });
+  const b = withRecords({ weighIns: { '2026-11-01': wi(81, at(1)) } });
+  assert.deepEqual(merge(a, b), merge(b, a));
+});
+
+test('merge: stays associative when a newer session closes before it meets an older open one', () => {
+  const r = session('r', 0, [], { endedAt: null, updatedAt: at(0) });
+  const sOpen = session('s', 1, [], { endedAt: null, updatedAt: at(1) });
+  const sDone = { ...sOpen, endedAt: at(1, 30), updatedAt: at(1, 30) };
+  const a = withRecords({ sessions: { r } });
+  const b = withRecords({ sessions: { s: sOpen } });
+  const c = withRecords({ sessions: { s: sDone } });
+  assert.deepEqual(merge(merge(a, b), c), merge(a, merge(b, c)));
+});
+
+/** Small seeded PRNG so the property test is reproducible. */
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+
+test('merge: commutative, associative and idempotent over 300 random triples', () => {
+  const rand = rng(42);
+  const pick = (xs) => xs[Math.floor(rand() * xs.length)];
+  // Each version of a record gets its own timestamp, as real writes do.
+  const versions = (n, make) => Array.from({ length: n }, (_, v) => make(v, at(v + 1, Math.floor(rand() * 50))));
+  const pool = {
+    sessions: ['s1', 's2', 's3', 's4'].map((id, i) => versions(4, (v, t) => session(id, i, [['bench', reps(1 + v, 60, 10)]], {
+      startedAt: at(i), updatedAt: t, endedAt: pick([null, t]), deleted: rand() < 0.25,
+    }))),
+    weighIns: ['2026-11-01', '2026-11-02', '2026-11-03'].map((d) => versions(3, (v, t) => [d, wi(80 + v, t, rand() < 0.3)])),
+    settings: versions(4, (v, t) => settings({ goal: pick(['cut', 'bulk', 'maintain']), updatedAt: t })),
+  };
+  const randomDb = () => withRecords({
+    sessions: Object.fromEntries(pool.sessions.filter(() => rand() < 0.7).map((vs) => { const s = pick(vs); return [s.id, s]; })),
+    weighIns: Object.fromEntries(pool.weighIns.filter(() => rand() < 0.7).map((vs) => pick(vs))),
+    settings: pick(pool.settings),
+  });
+  for (let i = 0; i < 300; i++) {
+    const [a, b, c] = [randomDb(), randomDb(), randomDb()];
+    assert.deepEqual(merge(a, b), merge(b, a), `commutative #${i}`);
+    assert.deepEqual(merge(merge(a, b), c), merge(a, merge(b, c)), `associative #${i}`);
+    const ab = merge(a, b);
+    assert.deepEqual(merge(ab, ab), ab, `idempotent #${i}`);
+    assert.deepEqual(merge(ab, b), ab, `absorbs a repeat #${i}`);
+  }
+});
+
+test('merge: a reducer-built db merged with itself is unchanged', () => {
+  const db = run(emptyDb({ bench: exercise('bench') }),
+    { type: 'startSession', now: at(0), id: 's1', title: 'A' },
+    { type: 'finishSession', now: at(0, 50), sessionId: 's1' },
+    { type: 'startSession', now: at(1), id: 's2', title: 'B' },
+    { type: 'logWeight', now: at(1), date: '2026-11-02', kg: 80 });
+  assert.deepEqual(merge(db, db), db);
+});
+
+// ---------------------------------------------------------------- sync transport
+
+/** A stand-in for the GitHub Contents API holding one file. `beforePut` simulates another device writing first. */
+function fakeGitHub({ token = 'tok', db = null, large = false } = {}) {
+  const enc = (text) => {
+    const bytes = new TextEncoder().encode(text);
+    return btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join('')).replace(/.{60}/g, '$&\n');
+  };
+  const dec = (b64) => new TextDecoder().decode(Uint8Array.from(atob(b64.replace(/\s/g, '')), (c) => c.charCodeAt(0)));
+  const state = { text: db && JSON.stringify(db), sha: db ? 'sha0' : null, n: 0, puts: [], calls: [], beforePut: null };
+  const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  const base = 'https://api.github.com/repos/me/data';
+  async function fetch(url, init = {}) {
+    const method = init.method ?? 'GET';
+    state.calls.push({ method, url, headers: init.headers });
+    if (init.headers?.Authorization !== `Bearer ${token}`) return json(401, { message: 'Bad credentials' });
+    if (method === 'GET' && url === `${base}/git/blobs/${state.sha}`) return json(200, { content: enc(state.text), encoding: 'base64' });
+    if (url !== `${base}/contents/liftlog.json`) return json(404, { message: 'Not Found' });
+    if (method === 'GET') {
+      if (state.text === null) return json(404, { message: 'Not Found' });
+      return json(200, large ? { content: '', encoding: 'none', sha: state.sha } : { content: enc(state.text), encoding: 'base64', sha: state.sha });
+    }
+    const body = JSON.parse(init.body);
+    state.puts.push(body);
+    if (state.beforePut) state.beforePut(state);
+    if ((body.sha ?? null) !== state.sha) return json(state.text === null ? 422 : 409, { message: 'sha does not match' });
+    state.text = dec(body.content);
+    state.sha = `sha${++state.n}`;
+    return json(200, { content: { sha: state.sha } });
+  }
+  return { fetch, state, remote: () => JSON.parse(state.text), write: (d) => { state.text = JSON.stringify(d); state.sha = `sha${++state.n}`; } };
+}
+const config = { repo: 'me/data', token: 'tok' };
+const device = (db) => {
+  const box = { db, sets: 0 };
+  return { box, getLocal: () => box.db, setLocal: (d) => { box.db = d; box.sets += 1; } };
+};
+
+test('sync: first upload when the file does not exist (404), with GitHub headers and UTF-8 content', async () => {
+  const gh = fakeGitHub();
+  const local = withRecords({ weighIns: { '2026-11-01': wi(80, at(1)) }, sessions: { s1: session('s1', 0, [], { title: 'Bänkdrücken 💪' }) } });
+  const d = device(local);
+  const result = await sync({ fetch: gh.fetch, ...d, config });
+  assert.equal(result.pushed, true);
+  assert.equal(gh.state.puts.length, 1);
+  assert.equal(gh.state.puts[0].sha, undefined, 'no sha for a new file');
+  assert.deepEqual(gh.remote(), local);
+  assert.equal(gh.remote().sessions.s1.title, 'Bänkdrücken 💪');
+  assert.deepEqual(d.box.db, local);
+  const h = gh.state.calls[0].headers;
+  assert.equal(h.Accept, 'application/vnd.github+json');
+  assert.equal(h.Authorization, 'Bearer tok');
+});
+
+test('sync: merges remote changes into local and uploads the union', async () => {
+  const gh = fakeGitHub({ db: withRecords({ weighIns: { '2026-11-01': wi(80, at(1)) } }) });
+  const d = device(withRecords({ weighIns: { '2026-11-02': wi(79, at(2)) } }));
+  await sync({ fetch: gh.fetch, ...d, config });
+  const both = withRecords({ weighIns: { '2026-11-01': wi(80, at(1)), '2026-11-02': wi(79, at(2)) } });
+  assert.deepEqual(d.box.db, both);
+  assert.deepEqual(gh.remote(), both);
+  assert.equal(gh.state.puts[0].sha, 'sha0');
+  const again = await sync({ fetch: gh.fetch, ...d, config });
+  assert.equal(again.pushed, false, 'nothing new to upload');
+  assert.equal(gh.state.puts.length, 1);
+});
+
+test('sync: on a sha conflict it refetches, merges the other write, and retries', async () => {
+  const gh = fakeGitHub({ db: withRecords({ weighIns: { '2026-11-01': wi(80, at(1)) } }) });
+  gh.state.beforePut = () => {
+    gh.state.beforePut = null;
+    gh.write(withRecords({ weighIns: { '2026-11-01': wi(80, at(1)), '2026-11-03': wi(78, at(3)) } }));
+  };
+  const d = device(withRecords({ weighIns: { '2026-11-02': wi(79, at(2)) } }));
+  await sync({ fetch: gh.fetch, ...d, config });
+  const all = withRecords({ weighIns: { '2026-11-01': wi(80, at(1)), '2026-11-02': wi(79, at(2)), '2026-11-03': wi(78, at(3)) } });
+  assert.equal(gh.state.puts.length, 2, 'one 409, one retry');
+  assert.deepEqual(gh.remote(), all);
+  assert.deepEqual(d.box.db, all);
+});
+
+test('sync: gives up with a conflict error after 3 retries', async () => {
+  const gh = fakeGitHub({ db: withRecords() });
+  let n = 0;
+  gh.state.beforePut = () => gh.write(withRecords({ weighIns: { [at(10 + n).slice(0, 10)]: wi(70, at(n++)) } }));
+  const d = device(withRecords({ weighIns: { '2026-11-02': wi(79, at(2)) } }));
+  await assert.rejects(sync({ fetch: gh.fetch, ...d, config }), (e) => e instanceof SyncError && e.kind === 'conflict');
+  assert.equal(gh.state.puts.length, 4);
+  assert.equal(d.box.sets, 0);
+});
+
+test('sync: a 401 fails as an auth error and leaves local data alone', async () => {
+  const gh = fakeGitHub({ token: 'right' });
+  const d = device(withRecords());
+  await assert.rejects(sync({ fetch: gh.fetch, ...d, config }), (e) => e instanceof SyncError && e.kind === 'auth');
+  assert.equal(d.box.sets, 0);
+  assert.equal(gh.state.puts.length, 0);
+});
+
+test('sync: a network failure is an offline error', async () => {
+  const d = device(withRecords());
+  const down = () => Promise.reject(new TypeError('Failed to fetch'));
+  await assert.rejects(sync({ fetch: down, ...d, config }), (e) => e instanceof SyncError && e.kind === 'offline');
+});
+
+test('sync: a remote file that is not a Liftlog db is never overwritten', async () => {
+  const gh = fakeGitHub({ db: { version: 2 } });
+  const d = device(withRecords());
+  await assert.rejects(sync({ fetch: gh.fetch, ...d, config }), (e) => e instanceof SyncError && e.kind === 'invalid');
+  assert.equal(gh.state.puts.length, 0);
+});
+
+test('sync: files over 1 MB are read through the blob API', async () => {
+  const gh = fakeGitHub({ db: withRecords({ weighIns: { '2026-11-01': wi(80, at(1)) } }), large: true });
+  const d = device(withRecords());
+  await sync({ fetch: gh.fetch, ...d, config });
+  assert.deepEqual(d.box.db.weighIns, { '2026-11-01': wi(80, at(1)) });
 });
