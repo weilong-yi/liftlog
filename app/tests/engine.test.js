@@ -1,4 +1,7 @@
-import { activeSession, emptyDb, live } from '../js/model.js';
+import {
+  e1rm, insights, isE1rmPr, prs, suggestNext, trend, weeklyRate, weeklySets,
+} from '../js/engine.js';
+import { activeSession, emptyDb, EPOCH, live } from '../js/model.js';
 import { reduce } from '../js/store.js';
 
 export const tests = [];
@@ -155,4 +158,267 @@ test('store: reduce never mutates its input', () => {
     { type: 'removeWeight', now: at(0, 7), date: '2026-11-01' },
     { type: 'updateSettings', now: at(0, 8), patch: { goal: 'bulk' } });
   assert.equal(db.settings.goal, 'bulk');
+});
+
+// ---------------------------------------------------------------- engine
+
+const exercise = (id, over = {}) => ({
+  id, name: id, aliases: [], equipment: 'barbell', primary: ['chest'], secondary: ['triceps', 'shoulders'],
+  incrementKg: 2.5, progression: { kind: 'double', sets: 3, repMin: 8, repMax: 12 }, updatedAt: EPOCH, deleted: false, ...over,
+});
+const BIG = { kind: 'double', sets: 3, repMin: 5, repMax: 8 };
+const LINEAR = { kind: 'linear', sets: 3, reps: 5 };
+const W = (kg, reps, rir = null) => ({ kind: 'working', kg, reps, rir, done: true });
+const set = (kind, kg, reps, done = true) => ({ kind, kg, reps, rir: null, done });
+/** A finished session on day `day` with entries given as [exerciseId, sets]. */
+const session = (id, day, entries, over = {}) => ({
+  id, startedAt: at(day), endedAt: at(day, 60), title: id, updatedAt: at(day, 60), deleted: false,
+  entries: entries.map(([exerciseId, sets]) => ({ exerciseId, sets, note: '' })), ...over,
+});
+const settings = (over = {}) => ({ unit: 'kg', goal: 'maintain', bodyweightKg: null, updatedAt: EPOCH, ...over });
+const reps = (n, kg, r) => Array.from({ length: n }, () => W(kg, r));
+
+test('e1rm: Epley kg*(1+reps/30), kg itself for a single, null above 12 reps', () => {
+  assert.close(e1rm(100, 5), 100 * (1 + 5 / 30));
+  assert.close(e1rm(60, 12), 84);
+  assert.equal(e1rm(100, 1), 100);
+  assert.equal(e1rm(100, 13), null);
+  assert.equal(e1rm(100, 0), null);
+});
+
+test('suggestNext double: every set at repMax adds one increment and targets repMin', () => {
+  const bench = exercise('bench');
+  const sessions = [
+    session('old', 0, [['bench', reps(3, 50, 8)]]),
+    session('last', 3, [['bench', [set('warmup', 40, 5), ...reps(3, 60, 12)]]]),
+    session('open', 5, [['bench', reps(3, 60, 4)]], { endedAt: null }),
+    session('gone', 6, [['bench', reps(3, 60, 4)]], { deleted: true }),
+  ];
+  const s = suggestNext(bench, sessions, settings());
+  assert.equal(s.kind, 'increase');
+  assert.deepEqual(s.sets, [{ kg: 62.5, reps: 8 }, { kg: 62.5, reps: 8 }, { kg: 62.5, reps: 8 }]);
+  assert.ok(s.reason.length > 0, 'has a reason');
+});
+
+test('suggestNext double: average RIR of 3 or more adds two increments', () => {
+  const bench = exercise('bench');
+  const easy = suggestNext(bench, [session('a', 0, [['bench', [W(60, 12, 3), W(60, 12, 3), W(60, 12, 4)]]])], settings());
+  assert.equal(easy.kind, 'increase');
+  assert.equal(easy.sets[0].kg, 65);
+  const exactly = suggestNext(bench, [session('a', 0, [['bench', [W(60, 12, 3), W(60, 12, 3), W(60, 12, 3)]]])], settings());
+  assert.equal(exactly.sets[0].kg, 65, 'an average of exactly 3 counts');
+  const hard = suggestNext(bench, [session('a', 0, [['bench', [W(60, 12, 3), W(60, 12, 2), W(60, 12, 3)]]])], settings());
+  assert.equal(hard.sets[0].kg, 62.5, 'average 2.67 stays at one increment');
+});
+
+test('suggestNext double: all sets at or above repMin hold the load and add a rep, capped at repMax', () => {
+  const bench = exercise('bench');
+  const s = suggestNext(bench, [session('a', 0, [['bench', [W(60, 10), W(60, 9), W(60, 8)]]])], settings());
+  assert.equal(s.kind, 'hold');
+  assert.deepEqual(s.sets, [{ kg: 60, reps: 11 }, { kg: 60, reps: 10 }, { kg: 60, reps: 9 }]);
+  const capped = suggestNext(bench, [session('a', 0, [['bench', [W(60, 12), W(60, 12), W(60, 10)]]])], settings());
+  assert.deepEqual(capped.sets.map((x) => x.reps), [12, 12, 11]);
+});
+
+test('suggestNext double: a set below repMin holds the load and targets repMin', () => {
+  const s = suggestNext(exercise('bench'), [session('a', 0, [['bench', [W(60, 9), W(60, 8), W(60, 7)]]])], settings());
+  assert.equal(s.kind, 'hold');
+  assert.deepEqual(s.sets, [{ kg: 60, reps: 8 }, { kg: 60, reps: 8 }, { kg: 60, reps: 8 }]);
+});
+
+test('suggestNext linear: all target reps adds one increment, otherwise holds', () => {
+  const squat = exercise('squat', { progression: LINEAR });
+  const up = suggestNext(squat, [session('a', 0, [['squat', reps(3, 100, 5)]])], settings());
+  assert.equal(up.kind, 'increase');
+  assert.deepEqual(up.sets, [{ kg: 102.5, reps: 5 }, { kg: 102.5, reps: 5 }, { kg: 102.5, reps: 5 }]);
+  const hold = suggestNext(squat, [session('a', 0, [['squat', [W(100, 5), W(100, 5), W(100, 4)]]])], settings());
+  assert.equal(hold.kind, 'hold');
+  assert.deepEqual(hold.sets, [{ kg: 100, reps: 5 }, { kg: 100, reps: 5 }, { kg: 100, reps: 5 }]);
+});
+
+test('suggestNext: no e1RM gain over 3 sessions deloads to 90% rounded to the increment', () => {
+  const squat = exercise('squat', { progression: LINEAR });
+  const missed = [W(100, 5), W(100, 5), W(100, 4)];
+  const sessions = [session('a', 0, [['squat', missed]]), session('b', 3, [['squat', missed]]), session('c', 6, [['squat', missed]])];
+  const s = suggestNext(squat, sessions, settings());
+  assert.equal(s.kind, 'deload');
+  assert.deepEqual(s.sets, [{ kg: 90, reps: 5 }, { kg: 90, reps: 5 }, { kg: 90, reps: 5 }]);
+  assert.ok(/stall/i.test(s.reason), 'reason names the stall');
+  assert.ok(!/calorie deficit/.test(s.reason), 'no cut wording on maintain');
+
+  const bench = exercise('bench', { progression: BIG });
+  const flat = [W(80, 8), W(80, 8), W(80, 7)];
+  const b = suggestNext(bench, [session('a', 0, [['bench', flat]]), session('b', 3, [['bench', flat]]), session('c', 6, [['bench', flat]])], settings());
+  assert.equal(b.kind, 'deload');
+  assert.equal(b.sets[0].kg, 72.5, '72 kg rounds to the 2.5 kg increment');
+  assert.equal(b.sets[0].reps, 5);
+});
+
+test('suggestNext: on a cut the stall reason says stalls are expected in a calorie deficit', () => {
+  const squat = exercise('squat', { progression: LINEAR });
+  const missed = [W(100, 5), W(100, 5), W(100, 4)];
+  const s = suggestNext(squat, [0, 3, 6].map((d) => session(`s${d}`, d, [['squat', missed]])), settings({ goal: 'cut' }));
+  assert.equal(s.kind, 'deload');
+  assert.ok(/calorie deficit/.test(s.reason));
+});
+
+test('suggestNext: rising e1RM, a load jump, or a deload is not a stall', () => {
+  const bench = exercise('bench');
+  const rising = [session('a', 0, [['bench', reps(3, 60, 8)]]), session('b', 3, [['bench', reps(3, 60, 9)]]), session('c', 6, [['bench', reps(3, 60, 10)]])];
+  assert.equal(suggestNext(bench, rising, settings()).kind, 'hold');
+  const jumped = [session('a', 0, [['bench', reps(3, 60, 12)]]), session('b', 3, [['bench', reps(3, 62.5, 8)]]), session('c', 6, [['bench', reps(3, 62.5, 8)]])];
+  const j = suggestNext(bench, jumped, settings());
+  assert.equal(j.kind, 'hold');
+  assert.deepEqual(j.sets.map((x) => x.reps), [9, 9, 9]);
+  const big = exercise('big', { progression: BIG });
+  const flat = [W(80, 8), W(80, 8), W(80, 7)];
+  const deloaded = [session('a', 0, [['big', flat]]), session('b', 3, [['big', flat]]), session('c', 6, [['big', [W(72.5, 8), W(72.5, 8), W(72.5, 7)]]])];
+  assert.equal(suggestNext(big, deloaded, settings()).kind, 'hold');
+});
+
+test('suggestNext: no history returns first with a reason asking for a working weight', () => {
+  const s = suggestNext(exercise('bench'), [session('a', 0, [['other', reps(3, 60, 10)]])], settings());
+  assert.equal(s.kind, 'first');
+  assert.equal(s.sets.length, 3);
+  assert.ok(/working weight/.test(s.reason));
+});
+
+test('suggestNext bodyweight: the load is added weight', () => {
+  const pull = exercise('pull', { equipment: 'bodyweight', primary: ['back'], secondary: ['biceps'] });
+  const up = suggestNext(pull, [session('a', 0, [['pull', reps(3, 0, 12)]])], settings());
+  assert.equal(up.kind, 'increase');
+  assert.equal(up.sets[0].kg, 2.5);
+  const flat = [0, 3, 6].map((d) => session(`s${d}`, d, [['pull', reps(3, 0, 10)]]));
+  assert.equal(suggestNext(pull, flat, settings()).kind, 'hold', 'no deload from zero added weight');
+});
+
+test('trend: Hacker\'s Diet smoothing seeded with the first weigh-in, skipping tombstones', () => {
+  const w = (kg, deleted = false) => ({ kg, updatedAt: EPOCH, deleted });
+  const pts = trend({ '2026-11-04': w(79), '2026-11-01': w(80), '2026-11-03': w(90, true), '2026-11-02': w(81) });
+  assert.deepEqual(pts.map((p) => p.date), ['2026-11-01', '2026-11-02', '2026-11-04']);
+  assert.close(pts[0].trend, 80);
+  assert.close(pts[1].trend, 80 + 0.1 * (81 - 80));
+  assert.close(pts[2].trend, 80.1 + 0.1 * (79 - 80.1));
+});
+
+test('weeklyRate: least-squares slope of the last 14 days of trend, per week', () => {
+  // x = days [0, 7, 10], y = [80, 79, 79.2]: Sxy = -4.8, Sxx = 474/9, slope*7 = -4.8*9*7/474.
+  const pts = [
+    { date: '2026-10-01', kg: 95, trend: 95 },
+    { date: '2026-11-01', kg: 80, trend: 80 },
+    { date: '2026-11-08', kg: 79, trend: 79 },
+    { date: '2026-11-11', kg: 79.2, trend: 79.2 },
+  ];
+  assert.close(weeklyRate(pts), (-4.8 * 9 * 7) / 474, 'old point ignored', 1e-9);
+  assert.equal(weeklyRate(pts.slice(-1)), null, 'one point');
+  assert.equal(weeklyRate([{ date: '2026-11-01', kg: 80, trend: 80 }, { date: '2026-11-07', kg: 79, trend: 79 }]), null, 'span of 6 days');
+  assert.close(weeklyRate([{ date: '2026-11-01', kg: 80, trend: 80 }, { date: '2026-11-08', kg: 79.3, trend: 79.3 }]), -0.7);
+});
+
+test('weeklySets: counted sets give 1 per primary muscle and 0.5 per secondary, inside the window', () => {
+  const db = {
+    ...emptyDb({ bench: exercise('bench') }),
+    sessions: {
+      in: session('in', 2, [['bench', [set('warmup', 40, 10), W(60, 10), W(60, 10), W(60, 9), set('failure', 60, 6), set('drop', 40, 12)]]]),
+      open: session('open', 3, [['bench', [W(60, 10), set('working', 60, 10, false)]]], { endedAt: null }),
+      out: session('out', 9, [['bench', reps(5, 60, 10)]]),
+      gone: session('gone', 4, [['bench', reps(5, 60, 10)]], { deleted: true }),
+    },
+  };
+  const sets = weeklySets(db, at(0), at(7));
+  assert.equal(sets.chest, 5, '3 working + 1 failure + 1 done in the open session');
+  assert.equal(sets.triceps, 2.5);
+  assert.equal(sets.shoulders, 2.5);
+  assert.equal(sets.back, 0);
+  assert.equal(Object.keys(sets).length, 10, 'every muscle present');
+});
+
+const dbOf = ({ exercises = {}, sessions = [], weighIns = {}, settings: s = {} }) => ({
+  ...emptyDb(exercises), sessions: Object.fromEntries(sessions.map((x) => [x.id, x])), weighIns, settings: settings(s),
+});
+const titles = (list) => list.map((i) => i.title);
+const TODAY = at(30);
+
+test('insights: a stalled lift warns, an improving one does not', () => {
+  const ex = { bench: exercise('Bench', { id: 'bench', progression: BIG }) };
+  const flat = [W(80, 8), W(80, 8), W(80, 7)];
+  const stalled = insights(dbOf({ exercises: ex, sessions: [20, 24, 28].map((d) => session(`s${d}`, d, [['bench', flat]])) }), TODAY);
+  const card = stalled.find((i) => i.title === 'Bench has stalled');
+  assert.ok(card, 'stall insight present');
+  assert.equal(card.severity, 'warn');
+  const rising = [20, 24, 28].map((d, i) => session(`s${d}`, d, [['bench', reps(3, 80, 5 + i)]]));
+  assert.ok(!titles(insights(dbOf({ exercises: ex, sessions: rising }), TODAY)).includes('Bench has stalled'));
+  const old = [0, 1, 2].map((d) => session(`s${d}`, d - 10, [['bench', flat]]));
+  assert.ok(!titles(insights(dbOf({ exercises: ex, sessions: old }), TODAY)).includes('Bench has stalled'), 'not trained in 28 days');
+});
+
+test('insights: muscles under 10 or over 20 sets need 2+ sessions in the last 7 days', () => {
+  const ex = { bench: exercise('bench') };
+  const two = dbOf({ exercises: ex, sessions: [session('a', 26, [['bench', reps(2, 60, 10)]]), session('b', 28, [['bench', reps(2, 60, 10)]])] });
+  const low = insights(two, TODAY).find((i) => i.title === 'Low weekly volume');
+  assert.ok(low && /chest 4/.test(low.reason), 'chest has 4 sets');
+  const one = dbOf({ exercises: ex, sessions: [session('a', 28, [['bench', reps(2, 60, 10)]])] });
+  assert.ok(!titles(insights(one, TODAY)).some((t) => /weekly volume/.test(t)), 'one session is not enough');
+  const lots = dbOf({ exercises: ex, sessions: [session('a', 26, [['bench', reps(11, 60, 10)]]), session('b', 28, [['bench', reps(11, 60, 10)]])] });
+  const list = insights(lots, TODAY);
+  const high = list.find((i) => i.title === 'High weekly volume');
+  assert.ok(high && /chest 22/.test(high.reason), 'chest 22 is over 20');
+  assert.ok(!/chest/.test(list.find((i) => i.title === 'Low weekly volume').reason), 'chest is not low');
+});
+
+/** 40 daily weigh-ins ending on TODAY's date, changing by `perDay` kg. */
+const weighIns = (perDay) => Object.fromEntries(Array.from({ length: 40 }, (_, i) => [
+  at(30 - 39 + i).slice(0, 10), { kg: 80 + perDay * i, updatedAt: EPOCH, deleted: false },
+]));
+
+test('insights: weight rate that does not match the goal', () => {
+  const has = (goal, perDay, title) => titles(insights(dbOf({ weighIns: weighIns(perDay), settings: { goal } }), TODAY)).includes(title);
+  assert.ok(has('cut', 0.03, 'Weight is trending up on a cut'));
+  assert.ok(!has('maintain', 0.03, 'Weight is trending up on a cut'));
+  assert.ok(has('cut', -0.15, 'Losing weight fast'), '-1.05 kg/week is about -1.4%');
+  assert.ok(!has('cut', -0.05, 'Losing weight fast'), '-0.35 kg/week is about -0.45%');
+  assert.ok(has('bulk', 0.15, 'Gaining weight fast'), '+1.05 kg/week is about +1.2%');
+  assert.ok(!has('bulk', 0.03, 'Gaining weight fast'), '+0.21 kg/week is about +0.25%');
+});
+
+test('insights: deload week when 3 or more lifts stall', () => {
+  const flat = [W(80, 8), W(80, 8), W(80, 7)];
+  const lifts = ['a', 'b', 'c'];
+  const exercises = Object.fromEntries(lifts.map((id) => [id, exercise(id, { progression: BIG })]));
+  const sessions = (ids) => [0, 4, 8, 12, 16, 20, 24, 28].map((d) => session(`s${d}`, d, ids.map((id) => [id, flat])));
+  assert.ok(titles(insights(dbOf({ exercises, sessions: sessions(lifts) }), TODAY)).includes('Consider a deload week'));
+  assert.ok(!titles(insights(dbOf({ exercises, sessions: sessions(['a', 'b']) }), TODAY)).includes('Consider a deload week'));
+});
+
+test('insights: deload week when last 7 days of volume load exceed 1.5x the prior 28-day weekly average', () => {
+  const exercises = { bench: exercise('bench') };
+  const prior = [2, 9, 16, 22].map((d, i) => session(`p${d}`, d, [['bench', reps(3, 60 + i * 2.5, 10)]]));
+  const spike = dbOf({ exercises, sessions: [...prior, session('now', 28, [['bench', reps(8, 70, 10)]])] });
+  assert.ok(titles(insights(spike, TODAY)).includes('Consider a deload week'), '5600 vs about 1980 a week');
+  const steady = dbOf({ exercises, sessions: [...prior, session('now', 28, [['bench', reps(3, 70, 10)]])] });
+  assert.ok(!titles(insights(steady, TODAY)).includes('Consider a deload week'), '2100 vs about 1980 a week');
+});
+
+test('insights: no session in 7 or more days', () => {
+  const exercises = { bench: exercise('bench') };
+  const eight = insights(dbOf({ exercises, sessions: [session('a', 22, [['bench', reps(3, 60, 10)]])] }), TODAY);
+  assert.ok(titles(eight).includes('No workout in 8 days'));
+  const six = insights(dbOf({ exercises, sessions: [session('a', 24, [['bench', reps(3, 60, 10)]])] }), TODAY);
+  assert.ok(!titles(six).some((t) => t.startsWith('No workout')));
+});
+
+test('prs: best e1RM and heaviest counted set; isE1rmPr compares against that best', () => {
+  const sessions = [
+    session('a', 0, [['bench', [W(100, 5), W(110, 1), set('warmup', 120, 1)]]]),
+    session('b', 3, [['bench', [W(90, 10)]]]),
+    session('c', 6, [['bench', [W(130, 1)]]], { deleted: true }),
+  ];
+  const p = prs('bench', sessions);
+  assert.close(p.e1rm.value, 120, '90 x 10 = 120');
+  assert.equal(p.e1rm.date, at(3));
+  assert.equal(p.heaviest.kg, 110, 'warmups and deleted sessions do not count');
+  assert.ok(isE1rmPr(W(95, 10), 'bench', sessions), '126.7 beats 120');
+  assert.ok(!isE1rmPr(W(90, 10), 'bench', sessions), 'a tie is not a PR');
+  assert.ok(!isE1rmPr(set('warmup', 200, 5), 'bench', sessions), 'warmups never PR');
+  assert.ok(!isE1rmPr(W(50, 5), 'squat', sessions), 'no earlier best');
 });
