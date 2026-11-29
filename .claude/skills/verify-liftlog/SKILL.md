@@ -144,6 +144,7 @@ Run it after every attempt, including failed ones. To confirm nothing is left ru
 ## Gotchas
 
 - **Stale files from the service worker.** The service worker serves cached files first. After you edit files under `app/` during a run, a reload can still show the old code until `CACHE` in `app/sw.js` changes. Launch with `--no-sw` when verifying edits. Leave it on (the default) when proving offline behaviour.
+- **`offline on` is enforced by the harness for GitHub.** Playwright still answers routed requests in an offline context, so the driver makes the fake GitHub refuse an offline device's requests itself.
 - **Real time, real time zone.** Device clocks are not faked, so the "last 7 days" insights depend on today's date. Weigh-ins can be back-dated through the **Date** field.
 - **Sync config must match the fake.** The Settings repo field defaults to `weilong-yi/liftlog-data`. Replace it with `verify/liftlog-data` and token `verify-token`. Otherwise the fake returns 404/401 and the status shows an auth error, which is the right behaviour for a wrong repo or token.
-- **Expected console noise.** Chrome logs every non-2xx fetch. The driver ignores 401/404/409 from api.github.com, because those are the sync protocol working. Every other console error is real.
+- **Expected console noise.** Chrome logs every non-2xx fetch. The driver ignores 401/404/409 and `ERR_INTERNET_DISCONNECTED` from api.github.com, because those are the sync protocol working. Every other console error is real.

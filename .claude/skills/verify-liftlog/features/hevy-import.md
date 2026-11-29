@@ -33,12 +33,17 @@ Steps:
   Then `vctl state` → `sessions: 7`, not 14.
 - **lbs file.**
   `vctl browser upload --css 'input[data-import="hevy"]' --file app/tests/fixtures/hevy_sample_lbs.csv`
-  Then check one weight in `vctl state --save lbs` against the fixture value ÷ 2.20462.
+  The toast reads "Imported 2 workouts from Hevy, 2 new".
+  In `vctl state --save lbs`, read `raw.sessions` for "Upper" on 3 Nov: bench is `warmup 43.09 kg`, then `working 61.235 kg × 8, rir 2` (135 lb ÷ 2.20462; RPE 8 → RIR 2). Unknown "Zercher Squat" exists with no muscles.
 - **Today.**
   `vctl browser click --within '#tabs' --role link --name Today && vctl browser text --css '.insight h3' --all`
   This lists the insight titles. When the fixture's sessions fall in the stall window, it includes "Overhead Press (Barbell) has stalled".
   `vctl browser count --css '.recent li'` → `7`.
   `vctl browser screenshot today-after-import --full`
+- **JSON backup, rejected.** On a fresh device, write `{"version":2}` to a scratch file.
+  `vctl browser upload --css 'input[data-import="json"]' --file <it> && vctl browser text --css '.toast'` → "backup.version is 2, but this Liftlog reads version 1". `vctl state` → `"db": null`; nothing was saved.
+- **JSON backup, accepted.** Use the `raw` object from a `state --save` file as the backup.
+  Upload it to `input[data-import="json"]`. The toast reads "Backup merged. Newer local changes were kept.", and `vctl state` shows the same session count as the source.
 - **Second view.** `vctl state --save after-import` → `sessions: 7`, `exercises` ≥ 47. Unknown Hevy exercises are added with no muscles.
 - **Close.** `vctl errors`.
 

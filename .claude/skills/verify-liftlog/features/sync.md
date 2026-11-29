@@ -42,9 +42,9 @@ Steps:
   2. Tap **Sync now** on a, then b, then a: `vctl browser click [--device b] --role button --name "Sync now"`.
   3. `vctl state --save conv` and `vctl state --device b --save conv` must show the same `weigh_ins` count, the same latest weigh-in, and `goal: bulk`.
   4. `vctl gh` shows the same.
-- **Auto sync.** Log another weigh-in on a without tapping Sync now. Run `vctl browser wait --css '[data-sync-status]' --text 'Synced' --timeout 15`, then `vctl gh` → `puts` has gone up.
-- **Auth failure.** On a, fill the token with `wrong` and tap **Save & sync**. The status shows "Auth failed, check token", and `vctl gh` → `puts` is unchanged.
-- **Offline.** `vctl browser offline on`, log a weigh-in, then tap Sync now. The status shows "Offline, will retry". Then `vctl browser offline off` and tap Sync now. The status shows "Synced just now", and `vctl gh` has the weigh-in.
+- **Auto sync.** Note `puts` from `vctl gh`. Log another weigh-in on a without tapping Sync now. Wait about 5 s (the debounce is 3 s), then `vctl gh` → `puts` is one higher and `weigh_ins` includes the new one. Don't wait on the status text; it already says "Synced just now" from the previous sync.
+- **Auth failure.** On a, fill the token with `wrong` and tap **Save & sync**. The status shows "Auth failed, check token", `#sync-dot` has `data-state="auth"`, and `vctl gh` → `puts` is unchanged. Put back `verify-token` and tap **Save & sync**, and the status returns to "Synced just now".
+- **Offline.** `vctl browser offline on`, log a weigh-in, then tap Sync now. The status shows "Offline, will retry" (`#sync-dot` `data-state="offline"`), `vctl gh` is unchanged, and `vctl state` has the new weigh-in locally. Then `vctl browser offline off` and tap Sync now. The status shows "Synced just now", and `vctl gh` has the weigh-in.
 - **Close.** `vctl errors`.
 
 ## Gotchas
@@ -52,4 +52,5 @@ Steps:
 - The fake accepts only `verify/liftlog-data` and `verify-token`. The Settings default repo is the user's real `weilong-yi/liftlog-data`. Every api.github.com request is routed to the fake, so the real repo is never touched. Without the replacement, though, you get a 404 or auth error, not a sync.
 - This proves Liftlog's merge and its use of the Contents API contract. It does **not** prove real GitHub: CORS, fine-grained token scopes, rate limits, and the blob-API path for files over 1 MB. Report those as not verified.
 - The merge is per whole record, last writer wins. Two devices editing the same open session lose one side's changes. That's a known design limit, not a harness failure.
+- Tap Sync now from Settings, and allow about 1.5 s per sync before reading state.
 - `vctl gh --reset` empties the fake repo mid-run, to re-test first upload.

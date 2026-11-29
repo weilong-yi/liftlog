@@ -132,7 +132,7 @@ def daemon(run):
     inst = json.loads((STATE_ROOT / run / "instance.json").read_text())
     art = Path(inst["artifacts"])
     gh = FakeGitHub()
-    devices, errors = {}, []
+    devices, errors, offline = {}, [], set()
     pw = sync_playwright().start()
     browser = pw.chromium.launch(channel="chrome", headless=True)
 
@@ -143,8 +143,8 @@ def daemon(run):
     def on_console(name, msg):
         if msg.type != "error":
             return
-        if msg.location.get("url", "").startswith("https://api.github.com/") and ("status of 404" in msg.text or "status of 401" in msg.text or "status of 409" in msg.text):
-            return  # Chrome logs every non-2xx fetch; these are the sync protocol working
+        if msg.location.get("url", "").startswith("https://api.github.com/") and any(k in msg.text for k in ("status of 401", "status of 404", "status of 409", "ERR_INTERNET_DISCONNECTED")):
+            return  # Chrome logs every non-2xx or failed fetch; these are the sync protocol working (offline included)
         errors.append(f"[{name}] {msg.text}")
         log(f"CONSOLE-ERROR [{name}] {msg.text}")
 
@@ -152,7 +152,9 @@ def daemon(run):
         if name not in devices:
             ctx = browser.new_context(viewport=VIEWPORT, device_scale_factor=2, has_touch=True,
                                       service_workers="block" if inst["no_sw"] else "allow")
-            ctx.route("https://api.github.com/**", gh.handle)
+            # Playwright fulfils routed requests even in an offline context, so the fake must refuse them itself.
+            ctx.route("https://api.github.com/**", lambda route, req, name=name:
+                      route.abort("internetdisconnected") if name in offline else gh.handle(route, req))
             page = ctx.new_page()
             page.on("pageerror", lambda e: (errors.append(f"[{name}] pageerror: {e}"), log(f"PAGEERROR [{name}] {e}")))
             page.on("console", lambda m: on_console(name, m))
@@ -188,6 +190,7 @@ def daemon(run):
             return page.url
         if act == "offline":
             devices[a["device"]][0].set_offline(a["value"] == "on")
+            (offline.add if a["value"] == "on" else offline.discard)(a["device"])
             return f"offline={a['value']}"
         if act == "eval":
             return page.evaluate(a["expr"])

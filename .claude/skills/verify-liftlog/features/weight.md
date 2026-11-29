@@ -38,11 +38,17 @@ Steps:
   `vctl browser text --css '.stat' --text '% bodyweight'` shows a negative `%/wk`.
   `vctl browser value --label "Weight in kg"` → `79.8`, prefilled with the last value.
 - **Persistence.** `vctl browser reload && vctl state` → `weigh_ins: 12`, `latest_weigh_in` is today at `79.8 kg`.
-- **Delete.** Tap a row's delete control. The row count drops and a `.toast` offers Undo. Tap Undo and the count comes back. `vctl state` shows the tombstone count going up and then back down.
+- **Delete.**
+  `vctl browser click --role button --name "Delete weigh-in on $(date +%F)" && vctl browser text --css '.toast'` → "Deleted <day>" and Undo.
+  `.weigh-row` count → 11. `vctl state` → `weigh_ins: 11`, `tombstones: 1`.
+- **Undo.**
+  `vctl browser click --within '.toast' --role button --name Undo`
+  `.weigh-row` count → 12. `vctl state` → `weigh_ins: 12`, `tombstones: 0`.
 - **Close.** `vctl errors`.
 
 ## Gotchas
 
+- Undo re-logs the weigh-in, so the deleted-record marker is replaced and `tombstones` goes back to 0.
 - The Date field has `max` set to today, so a future date is refused by the input itself.
 - Body weight shows to 0.1 precision (79.8, not 79.75). Lifting loads round to 0.25 kg / 0.5 lb.
 - With fewer than 7 days between the first and last weigh-in, the rate is blank by design.
